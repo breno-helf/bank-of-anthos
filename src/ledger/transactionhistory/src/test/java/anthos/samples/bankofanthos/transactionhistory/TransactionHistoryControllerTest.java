@@ -18,6 +18,8 @@ package anthos.samples.bankofanthos.transactionhistory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.initMocks;
 
@@ -31,11 +33,16 @@ import io.micrometer.core.instrument.Clock;
 import io.micrometer.core.lang.Nullable;
 import io.micrometer.stackdriver.StackdriverConfig;
 import io.micrometer.stackdriver.StackdriverMeterRegistry;
+import java.lang.reflect.Field;
+import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -72,7 +79,7 @@ class TransactionHistoryControllerTest {
     private static final String PUBLIC_KEY_PATH = "path/";
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
         initMocks(this);
         StackdriverMeterRegistry meterRegistry = new StackdriverMeterRegistry(new StackdriverConfig() {
             @Override
@@ -96,8 +103,44 @@ class TransactionHistoryControllerTest {
         transactionHistoryController = new TransactionHistoryController(ledgerReader,
             meterRegistry, verifier, PUBLIC_KEY_PATH, cache, LOCAL_ROUTING_NUM, VERSION);
 
+        // The controller registers a callback with the ledger reader in its
+        // constructor; capture it so the cache-update behaviour can be tested.
+        ArgumentCaptor<LedgerReaderCallback> callbackCaptor =
+            ArgumentCaptor.forClass(LedgerReaderCallback.class);
+        verify(ledgerReader).startWithCallback(callbackCaptor.capture());
+        ledgerCallback = callbackCaptor.getValue();
+
+        // @Value defaults are not applied outside a Spring context.
+        setHistoryLimit(100);
+
         when(verifier.verify(TOKEN)).thenReturn(jwt);
         when(jwt.getClaim(JWT_ACCOUNT_KEY)).thenReturn(claim);
+    }
+
+    private LedgerReaderCallback ledgerCallback;
+
+    private static Transaction transaction(String fromAcct, String fromRoute,
+            String toAcct, String toRoute) {
+        Transaction transaction = org.mockito.Mockito.mock(Transaction.class);
+        when(transaction.getFromAccountNum()).thenReturn(fromAcct);
+        when(transaction.getFromRoutingNum()).thenReturn(fromRoute);
+        when(transaction.getToAccountNum()).thenReturn(toAcct);
+        when(transaction.getToRoutingNum()).thenReturn(toRoute);
+        return transaction;
+    }
+
+    private void setHistoryLimit(int limit) throws Exception {
+        Field field = TransactionHistoryController.class
+            .getDeclaredField("historyLimit");
+        field.setAccessible(true);
+        field.set(transactionHistoryController, limit);
+    }
+
+    private void setExtraLatency(Integer millis) throws Exception {
+        Field field = TransactionHistoryController.class
+            .getDeclaredField("extraLatencyMillis");
+        field.setAccessible(true);
+        field.set(transactionHistoryController, millis);
     }
 
     @Test
@@ -199,6 +242,90 @@ class TransactionHistoryControllerTest {
         // Then
         assertNotNull(actualResult);
         assertEquals(HttpStatus.UNAUTHORIZED, actualResult.getStatusCode());
+    }
+
+    @Test
+    @DisplayName("Given a configured extra latency, transactions are still returned")
+    void getTransactionsAppliesExtraLatency() throws Exception {
+        // Given
+        when(claim.asString()).thenReturn(AUTHED_ACCOUNT_NUM);
+        when(cache.get(AUTHED_ACCOUNT_NUM)).thenReturn(transactions);
+        setExtraLatency(1);
+
+        // When
+        final ResponseEntity actualResult = transactionHistoryController
+            .getTransactions(BEARER_TOKEN, AUTHED_ACCOUNT_NUM);
+
+        // Then
+        assertNotNull(actualResult);
+        assertEquals(HttpStatus.OK, actualResult.getStatusCode());
+    }
+
+    @Test
+    @DisplayName("A local transaction updates the cache for both sender and receiver")
+    void ledgerCallbackUpdatesCacheForBothAccounts() {
+        // Given a cache already holding entries for both accounts.
+        Map<String, Deque<Transaction>> cacheMap = new HashMap<>();
+        Deque<Transaction> fromHistory = new ArrayDeque<>();
+        Deque<Transaction> toHistory = new ArrayDeque<>();
+        cacheMap.put(AUTHED_ACCOUNT_NUM, fromHistory);
+        cacheMap.put(NON_AUTHED_ACCOUNT_NUM, toHistory);
+        when(cache.asMap()).thenReturn(new java.util.concurrent.ConcurrentHashMap<>(cacheMap));
+
+        Transaction tx = transaction(AUTHED_ACCOUNT_NUM, LOCAL_ROUTING_NUM,
+            NON_AUTHED_ACCOUNT_NUM, LOCAL_ROUTING_NUM);
+
+        // When
+        ledgerCallback.processTransaction(tx);
+
+        // Then both cached histories received the new transaction.
+        assertEquals(1, cache.asMap().get(AUTHED_ACCOUNT_NUM).size());
+        assertEquals(1, cache.asMap().get(NON_AUTHED_ACCOUNT_NUM).size());
+    }
+
+    @Test
+    @DisplayName("A transaction for an uncached or foreign account leaves the cache untouched")
+    void ledgerCallbackIgnoresForeignAndUncachedAccounts() {
+        // Cache only holds the sender; receiver uses a foreign routing number.
+        Deque<Transaction> fromHistory = new ArrayDeque<>();
+        java.util.concurrent.ConcurrentHashMap<String, Deque<Transaction>> cacheMap =
+            new java.util.concurrent.ConcurrentHashMap<>();
+        cacheMap.put(AUTHED_ACCOUNT_NUM, fromHistory);
+        when(cache.asMap()).thenReturn(cacheMap);
+
+        // from routing is foreign (skip), to account not cached (skip).
+        Transaction tx = transaction(AUTHED_ACCOUNT_NUM, "000000000",
+            "5555555555", LOCAL_ROUTING_NUM);
+
+        // When
+        ledgerCallback.processTransaction(tx);
+
+        // Then nothing was added.
+        assertEquals(0, fromHistory.size());
+    }
+
+    @Test
+    @DisplayName("The cached history is trimmed once it exceeds the history limit")
+    void ledgerCallbackTrimsHistoryBeyondLimit() throws Exception {
+        setHistoryLimit(1);
+        Deque<Transaction> history = new ArrayDeque<>();
+        java.util.concurrent.ConcurrentHashMap<String, Deque<Transaction>> cacheMap =
+            new java.util.concurrent.ConcurrentHashMap<>();
+        cacheMap.put(AUTHED_ACCOUNT_NUM, history);
+        when(cache.asMap()).thenReturn(cacheMap);
+
+        Transaction first = transaction(AUTHED_ACCOUNT_NUM, LOCAL_ROUTING_NUM,
+            NON_AUTHED_ACCOUNT_NUM, "000000000");
+        Transaction second = transaction(AUTHED_ACCOUNT_NUM, LOCAL_ROUTING_NUM,
+            NON_AUTHED_ACCOUNT_NUM, "000000000");
+
+        // When two transactions arrive but the limit is one.
+        ledgerCallback.processTransaction(first);
+        ledgerCallback.processTransaction(second);
+
+        // Then only the most recent transaction is retained.
+        assertEquals(1, history.size());
+        assertTrue(history.peekFirst() == second);
     }
 
     @Test
