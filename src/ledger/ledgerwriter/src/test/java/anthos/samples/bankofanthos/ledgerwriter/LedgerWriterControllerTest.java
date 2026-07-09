@@ -21,6 +21,8 @@ import static anthos.samples.bankofanthos.ledgerwriter.ExceptionMessages.EXCEPTI
 import static anthos.samples.bankofanthos.ledgerwriter.ExceptionMessages.EXCEPTION_MESSAGE_WHEN_AUTHORIZATION_HEADER_NULL;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
@@ -40,11 +42,14 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.mockito.Mock;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestTemplate;
 
 class LedgerWriterControllerTest {
 
@@ -64,6 +69,8 @@ class LedgerWriterControllerTest {
     private Claim claim;
     @Mock
     private Clock clock;
+    @Mock
+    private RestTemplate restTemplate;
 
     private static final String VERSION = "v0.1.0";
     private static final String LOCAL_ROUTING_NUM = "123456789";
@@ -102,6 +109,8 @@ class LedgerWriterControllerTest {
                 meterRegistry,
                 transactionRepository, transactionValidator,
                 LOCAL_ROUTING_NUM, BALANCES_API_ADDR, VERSION);
+
+        ledgerWriterController.restTemplate = restTemplate;
 
         when(verifier.verify(TOKEN)).thenReturn(jwt);
         when(jwt.getClaim(
@@ -366,6 +375,52 @@ class LedgerWriterControllerTest {
                 actualResult.getBody());
         assertEquals(HttpStatus.INTERNAL_SERVER_ERROR,
                 actualResult.getStatusCode());
+    }
+
+    @Test
+    @DisplayName("Given the balance service returns the sender balance, " +
+            "getAvailableBalance returns it")
+    void getAvailableBalanceReturnsBalanceFromBalanceService() {
+        // Given
+        when(restTemplate.exchange(
+                eq(BALANCES_API_ADDR + "/" + AUTHED_ACCOUNT_NUM),
+                eq(HttpMethod.GET), any(HttpEntity.class), eq(Integer.class)))
+                .thenReturn(new ResponseEntity<>(SENDER_BALANCE,
+                        HttpStatus.OK));
+
+        // When
+        final int actualBalance = ledgerWriterController.getAvailableBalance(
+                TOKEN, AUTHED_ACCOUNT_NUM);
+
+        // Then
+        assertEquals(SENDER_BALANCE, actualBalance);
+    }
+
+    @Test
+    @DisplayName("Given the transaction is internal and the balance service " +
+            "reports enough funds, return HTTP Status 201")
+    void addTransactionSuccessWithBalanceServiceCall(TestInfo testInfo) {
+        // Given
+        when(transaction.getFromRoutingNum()).thenReturn(LOCAL_ROUTING_NUM);
+        when(transaction.getFromAccountNum()).thenReturn(AUTHED_ACCOUNT_NUM);
+        when(transaction.getAmount()).thenReturn(SMALLER_THAN_SENDER_BALANCE);
+        when(transaction.getRequestUuid()).thenReturn(testInfo.getDisplayName());
+        when(restTemplate.exchange(
+                eq(BALANCES_API_ADDR + "/" + AUTHED_ACCOUNT_NUM),
+                eq(HttpMethod.GET), any(HttpEntity.class), eq(Integer.class)))
+                .thenReturn(new ResponseEntity<>(SENDER_BALANCE,
+                        HttpStatus.OK));
+
+        // When
+        final ResponseEntity actualResult =
+                ledgerWriterController.addTransaction(
+                        BEARER_TOKEN, transaction);
+
+        // Then
+        assertNotNull(actualResult);
+        assertEquals(ledgerWriterController.READINESS_CODE,
+                actualResult.getBody());
+        assertEquals(HttpStatus.CREATED, actualResult.getStatusCode());
     }
 
     @Test

@@ -227,6 +227,39 @@ class TransactionValidatorTest {
         }
     }
 
+    @Test
+    @DisplayName("Given an external sender routing number, no exception " +
+            "is thrown even when the sender differs from the authed user")
+    void validateTransactionSuccessWhenExternalDeposit() {
+        // Given
+        when(transaction.getFromAccountNum()).thenReturn(
+                NON_AUTHED_ACCOUNT_NUM);
+        when(transaction.getFromRoutingNum()).thenReturn(TO_ROUTING_NUM);
+        when(transaction.getToAccountNum()).thenReturn(AUTHED_ACCOUNT_NUM);
+        when(transaction.getToRoutingNum()).thenReturn(LOCAL_ROUTING_NUM);
+
+        // Then
+        assertDoesNotThrow(() -> {
+            transactionValidator.validateTransaction(
+                    LOCAL_ROUTING_NUM, AUTHED_ACCOUNT_NUM, transaction);
+        });
+    }
+
+    @Test
+    @DisplayName("Given the same account number at a different bank, " +
+            "no exception is thrown")
+    void validateTransactionSuccessWhenSameAccountNumDifferentRoutingNum() {
+        // Given
+        when(transaction.getToAccountNum()).thenReturn(AUTHED_ACCOUNT_NUM);
+        when(transaction.getToRoutingNum()).thenReturn(TO_ROUTING_NUM);
+
+        // Then
+        assertDoesNotThrow(() -> {
+            transactionValidator.validateTransaction(
+                    LOCAL_ROUTING_NUM, AUTHED_ACCOUNT_NUM, transaction);
+        });
+    }
+
     void assertInvalidNumberHelper() {
         // When
         IllegalArgumentException exceptionThrown = assertThrows(
